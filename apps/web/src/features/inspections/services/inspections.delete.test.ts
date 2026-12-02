@@ -5,7 +5,13 @@ import { configureClient } from "@/shared/api/client";
 import { createClient, createConfig } from "@/shared/api/generated/client";
 import type { DraftsCollection } from "@/shared/sync/drafts";
 import { type SyncNotice, subscribeNotices } from "@/shared/sync/notices";
-import { type Outbox, enqueue, startOutbox } from "@/shared/sync/outbox";
+import {
+  type Outbox,
+  cancelTransaction,
+  enqueue,
+  isCancelable,
+  startOutbox,
+} from "@/shared/sync/outbox";
 
 import type { InspectionRecord } from "../models/inspection";
 import type { InspectionsCollection } from "./inspections.collection";
@@ -75,14 +81,14 @@ type PutAnswer = "ok" | "network" | "conflict";
 
 /**
  * O servidor falso. Cada `PUT` responde pelo `put` da vez (200 com a versão "v2", falha de rede ou 412) e cada
- * `DELETE`, pelo `remove` (204, 412 ou 409 `locked`, com a vistoria concluída em outro aparelho). Anota o método, a
- * chave e o If-Match de cada requisição que chegou.
+ * `DELETE`, pelo `remove` (204, 412, 409 `locked`, com a vistoria concluída em outro aparelho, ou uma falha de rede, e
+ * depois 204). Anota o método, a chave e o If-Match de cada requisição que chegou.
  */
 function fakeServer() {
   const sent: { method: string; key: string | null; ifMatch: string | null }[] = [];
   const answers = {
     put: "ok" as PutAnswer,
-    remove: 204 as 204 | 412 | "locked",
+    remove: 204 as 204 | 412 | "locked" | "network",
     lockedCurrent: undefined as Record<string, unknown> | undefined,
   };
   const client = configureClient(createClient(createConfig()), {
@@ -93,6 +99,10 @@ function fakeServer() {
       const id = new URL(request.url).pathname.split("/")[4]!;
       if (request.method === "PUT" && answers.put === "network") {
         answers.put = "ok";
+        throw new TypeError("Failed to fetch");
+      }
+      if (request.method === "DELETE" && answers.remove === "network") {
+        answers.remove = 204;
         throw new TypeError("Failed to fetch");
       }
       sent.push({
@@ -408,5 +418,82 @@ describe("exclusão da vistoria na outbox", () => {
     const queued = await local.outbox.peekOutbox();
     expect(queued.map(({ mutationFnName }) => mutationFnName)).toEqual([DELETE_INSPECTION]);
     expect(local.inspections.get(record.id)).toMatchObject({ deleting: true });
+  });
+});
+
+describe("cancelar a exclusão pelo OutboxPanel (#117, ADR 0070)", () => {
+  const removalOf = async (outbox: Outbox) => {
+    let found: Awaited<ReturnType<Outbox["peekOutbox"]>>[number] | undefined;
+    await vi.waitFor(async () => {
+      found = (await outbox.peekOutbox()).find((t) => t.mutationFnName === DELETE_INSPECTION);
+      expect(found).toBeDefined();
+    });
+    return found!;
+  };
+
+  it("nunca tentada, offline: nenhum DELETE sai, e a vistoria volta editável, sem 'Excluindo'", async () => {
+    canSend = false;
+    const server = fakeServer();
+    const local = await start(server);
+    const record = local.known();
+    await deleteInspection(local.store, record.id);
+    expect(local.inspections.get(record.id)?.deleting).toBe(true);
+
+    expect(await cancelTransaction(local.outbox, (await removalOf(local.outbox)).id)).toBe(true);
+
+    expect(local.inspections.get(record.id)?.deleting).toBeUndefined();
+    // Editável: salvar volta a pôr a vistoria na fila (com a exclusão na fila, não punha nada).
+    local.edit(record, "good");
+    await vi.waitFor(async () =>
+      expect((await local.outbox.peekOutbox()).map((t) => t.mutationFnName)).toContain(
+        UPSERT_INSPECTION,
+      ),
+    );
+    reconnect(local.outbox);
+    await drained(local.outbox);
+    expect(server.sent.map(({ method }) => method)).toEqual(["PUT"]);
+    expect(local.confirmed.get(record.id)?.version).toBe("v2");
+    expect(local.inspections.get(record.id)?.rooms[0]?.items[0]?.condition).toBe("good");
+  });
+
+  it("a edição na fila antes da exclusão cancelada não é compactada: sai, e o DELETE não", async () => {
+    canSend = false;
+    const server = fakeServer();
+    const local = await start(server);
+    const record = local.known();
+    local.edit(record, "fair");
+    await tick();
+    await deleteInspection(local.store, record.id);
+
+    expect(await cancelTransaction(local.outbox, (await removalOf(local.outbox)).id)).toBe(true);
+
+    expect(local.inspections.get(record.id)?.deleting).toBeUndefined();
+    expect(local.inspections.get(record.id)?.rooms[0]?.items[0]?.condition).toBe("fair");
+    reconnect(local.outbox);
+    await drained(local.outbox);
+    expect(server.sent.map(({ method }) => method)).toEqual(["PUT"]);
+    expect(local.confirmed.get(record.id)?.rooms[0]?.items[0]?.condition).toBe("fair");
+  });
+
+  it("já tentada (a requisição saiu e falhou): não é cancelável, e o DELETE sai depois", async () => {
+    const server = fakeServer();
+    const local = await start(server);
+    const record = local.known();
+    server.answers.remove = "network";
+
+    await deleteInspection(local.store, record.id);
+    const tried = await vi.waitFor(async () => {
+      const removal = await removalOf(local.outbox);
+      expect(removal.retryCount).toBeGreaterThan(0);
+      return removal;
+    });
+
+    expect(isCancelable(local.outbox, tried)).toBe(false);
+    expect(await cancelTransaction(local.outbox, tried.id)).toBe(false);
+    expect(local.inspections.get(record.id)?.deleting).toBe(true);
+    reconnect(local.outbox);
+    await drained(local.outbox);
+    expect(server.sent.map(({ method }) => method)).toEqual(["DELETE"]);
+    expect(local.inspections.has(record.id)).toBe(false);
   });
 });

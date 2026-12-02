@@ -863,6 +863,9 @@ describe("InspectionEditScreen", () => {
     const notice = screen.getByRole("status");
     expect(notice.textContent).toContain("Exclusão aguardando envio");
     expect(notice.textContent).toContain("Esta vistoria será excluída quando a conexão voltar.");
+    expect(notice.textContent).toContain(
+      "Para mantê-la, cancele a exclusão em Pendências enquanto ela não foi enviada.",
+    );
     expect((chip("Piso", "Novo") as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText("Excluindo")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Mais ações" })).toBeNull();

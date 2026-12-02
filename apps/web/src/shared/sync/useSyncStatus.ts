@@ -1,13 +1,13 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 
-import { retryNow, syncStatusStore } from "./sync-status";
+import { cancelQueued, retryNow, syncStatusStore } from "./sync-status";
 import { type OutboxItemView, describeSync } from "./sync-view";
 
 // Os tempos relativos ("há 2 min") andam sozinhos, sem precisar de uma mudança no sync.
 const CLOCK_MS = 30_000;
 
 /**
- * O que o shell mostra do sync (SyncStatus, OfflineBanner, OutboxPanel) e o "Tentar agora". `actions`: o que pede a
+ * O que o shell mostra do sync (SyncStatus, OfflineBanner, OutboxPanel), o "Tentar agora" e o "Cancelar". `actions`: o que pede a
  * pessoa fora da fila (os rascunhos em conflito).
  */
 export function useSyncStatus(actions: readonly OutboxItemView[] = []) {
@@ -28,5 +28,7 @@ export function useSyncStatus(actions: readonly OutboxItemView[] = []) {
     /** Transações na outbox, ou `null` enquanto ela não foi lida. */
     pending: snapshot.outboxRead ? snapshot.entries.length : null,
     retryNow,
+    /** "Cancelar": a exclusão nunca tentada sai da fila (ADR 0070). */
+    cancel: (id: string) => void cancelQueued(id),
   };
 }

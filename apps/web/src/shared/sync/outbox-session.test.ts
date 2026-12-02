@@ -68,6 +68,21 @@ describe("ownerOnlineDetector", () => {
     expect(detector.isOnline()).toBe(false);
   });
 
+  it("parado com o navegador sem rede, mesmo com a página visível (ADR 0070); a volta da rede o solta", async () => {
+    const onLine = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    // O `WebOnlineDetector` do pacote diz "online" com a página visível, mesmo com `navigator.onLine` falso.
+    const network = fakeNetwork(true);
+    const detector = ownerOnlineDetector(ana.id, network);
+    await enter(ana);
+
+    expect(document.visibilityState).toBe("visible");
+    expect(detector.isOnline()).toBe(false);
+
+    onLine.mockReturnValue(true);
+    expect(detector.isOnline()).toBe(true);
+    onLine.mockRestore();
+  });
+
   it("avisa o executor quando o dono entra, e não quando outro entra", async () => {
     const detector = ownerOnlineDetector(ana.id, fakeNetwork());
     const callback = vi.fn<() => void>();

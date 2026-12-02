@@ -165,6 +165,25 @@ describe("describeSync: OutboxPanel", () => {
     expect(waiting.map((i) => i.id)).toEqual([young.id]);
   });
 
+  it("cancelable (exclusão nunca tentada) só na pendente parada na fila, nunca enviando nem depois de falhar", () => {
+    const sending = entry({ cancelable: true, createdAt: minutesAgo(9) });
+    const waitingOne = entry({ cancelable: true, createdAt: minutesAgo(3) });
+    const failed = entry({ cancelable: true, retryCount: 1, createdAt: minutesAgo(2) });
+    const plain = entry({ createdAt: minutesAgo(1) });
+
+    const { waiting } = describeSync(
+      snapshot({ entries: [sending, waitingOne, failed, plain], running: 1 }),
+      now,
+    ).panel;
+
+    expect(waiting.map((i) => [i.state, i.cancelable])).toEqual([
+      ["enviando", undefined],
+      ["pendente", true],
+      ["pendente", undefined],
+      ["pendente", undefined],
+    ]);
+  });
+
   it("sem rótulo registrado para a mutationFn: título genérico", () => {
     const [item] = describeSync(snapshot({ entries: [entry({ mutationFnName: "outra" })] }), now)
       .panel.waiting;

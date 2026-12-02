@@ -1,4 +1,4 @@
-import type { Outbox } from "./outbox";
+import { type Outbox, cancelTransaction, isCancelable, wasCancelled } from "./outbox";
 
 // Estado do sync que o shell mostra (frontend.md, "UX de sincronização"): rede, transações da outbox e o último
 // envio confirmado. Sem React: o hook useSyncStatus lê daqui. A outbox não avisa quando muda, então é lida em
@@ -20,6 +20,8 @@ export interface OutboxEntry {
   createdAt: Date;
   retryCount: number;
   nextAttemptAt: number;
+  /** Uma exclusão nunca tentada: a pessoa pode cancelá-la no OutboxPanel (ADR 0070). */
+  cancelable?: boolean;
 }
 
 export interface SyncSnapshot {
@@ -66,7 +68,10 @@ const onOffline = () => update({ online: false });
 
 async function readOutbox() {
   if (!outbox) return;
-  const entries: OutboxEntry[] = (await outbox.peekOutbox())
+  const target = outbox;
+  // A cancelada fica no armazenamento até o executor passar por ela, mas já não está na fila para ninguém.
+  const entries: OutboxEntry[] = (await target.peekOutbox())
+    .filter((entry) => !wasCancelled(entry.idempotencyKey))
     .toSorted((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
     .map((entry) => ({
       id: entry.id,
@@ -77,6 +82,7 @@ async function readOutbox() {
       createdAt: new Date(entry.createdAt),
       retryCount: entry.retryCount,
       nextAttemptAt: entry.nextAttemptAt,
+      cancelable: isCancelable(target, entry),
     }));
   const running = outbox.getRunningCount();
   const { running: before, entries: shown, outboxRead } = current();
@@ -92,7 +98,8 @@ function sameEntries(a: OutboxEntry[], b: OutboxEntry[]): boolean {
       (entry, i) =>
         entry.id === b[i]?.id &&
         entry.retryCount === b[i]?.retryCount &&
-        entry.nextAttemptAt === b[i]?.nextAttemptAt,
+        entry.nextAttemptAt === b[i]?.nextAttemptAt &&
+        entry.cancelable === b[i]?.cancelable,
     )
   );
 }
@@ -147,6 +154,17 @@ export function recordSyncSuccess(at: Date = new Date()): void {
 /** Acorda a fila agora, sem esperar o backoff ("Tentar agora"). */
 export function retryNow(): void {
   outbox?.getOnlineDetector().notifyOnline();
+}
+
+/**
+ * "Cancelar" no OutboxPanel: cancela a exclusão nunca tentada e relê a fila na hora, para a lista sair do "Excluindo"
+ * sem esperar a próxima leitura. Devolve se cancelou (a que já foi tentada, não).
+ */
+export async function cancelQueued(transactionId: string): Promise<boolean> {
+  if (!outbox) return false;
+  const cancelled = await cancelTransaction(outbox, transactionId);
+  if (cancelled) await readOutbox();
+  return cancelled;
 }
 
 /** Volta ao estado inicial. Só para testes. */
