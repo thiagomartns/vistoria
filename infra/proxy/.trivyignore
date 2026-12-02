@@ -5,3 +5,15 @@
 # /api/* (file_server e reverse_proxy), sem templates nem markdown: nada passa pelo parser. O main do Caddy já está na
 # x/net 0.62.0, a da correção; sai na próxima release.
 CVE-2026-78661 exp:2026-12-31
+
+# OpenSSL 3.5.9-r0 (libcrypto3, libssl3) da base Alpine 3.24.4 da caddy:2.11.9-alpine: DoS por fila sem limite de
+# frames QUIC e por vazamento de memória em streams QUIC (#249). O caddy é Go estático e não usa o OpenSSL do sistema;
+# na imagem, ele só serve ao apk-tools, ao libcurl e ao ssl_client, fora do caminho do tráfego. A correção (3.5.10-r0)
+# está só no repositório apk; sai quando o Dependabot trouxer a caddy refeita sobre ela.
+CVE-2026-107494 exp:2026-12-31
+CVE-2026-124709 exp:2026-12-31
+
+# BusyBox 1.37.0-r31 (busybox, busybox-binsh) da mesma base: vazamento de informação pelo document root do httpd do
+# BusyBox sem configuração (#249). O httpd dele não roda: o processo da imagem é o Caddy. A correção (1.37.0-r32) está só
+# no repositório apk; sai junto com as do OpenSSL.
+CVE-2026-140044 exp:2026-12-31
