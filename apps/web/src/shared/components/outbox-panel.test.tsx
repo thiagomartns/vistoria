@@ -93,6 +93,39 @@ describe("OutboxPanel", () => {
 
     expect(onResolve).toHaveBeenCalledWith(resolvable);
   });
+
+  it("'Cancelar' só na exclusão nunca tentada (cancelable), e entrega o item a quem abriu", async () => {
+    const onCancel = vi.fn<(item: OutboxItemView) => void>();
+    const removal = { ...item("pendente", "Excluir vistoria · 7 ambientes"), cancelable: true };
+    renderPanel({
+      failing: [{ ...item("travada", "Excluir vistoria · 2 ambientes"), cancelable: true }],
+      waiting: [
+        { ...item("enviando", "Excluir vistoria · 3 ambientes"), cancelable: true },
+        item("pendente", "Vistoria · Apto 302"),
+        removal,
+      ],
+      onCancel,
+    });
+
+    const buttons = screen.getAllByRole("button", { name: "Cancelar" });
+    expect(buttons).toHaveLength(1);
+    expect(
+      within(screen.getByRole("region", { name: "Aguardando envio" }))
+        .getByText("Excluir vistoria · 7 ambientes")
+        .closest("li")
+        ?.contains(buttons[0] as HTMLElement),
+    ).toBe(true);
+    await userEvent.setup().click(buttons[0] as HTMLElement);
+
+    const { cancelable: _cancelable, ...shown } = removal;
+    expect(onCancel).toHaveBeenCalledWith(shown);
+  });
+
+  it("sem onCancel, nenhum 'Cancelar', nem no item cancelable", () => {
+    renderPanel({ waiting: [{ ...item("pendente", "Excluir vistoria"), cancelable: true }] });
+
+    expect(screen.queryByRole("button", { name: "Cancelar" })).toBeNull();
+  });
 });
 
 describe("OutboxPanelItem", () => {

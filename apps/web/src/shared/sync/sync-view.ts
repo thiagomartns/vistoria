@@ -14,6 +14,8 @@ export interface OutboxItemView {
   detail: string;
   /** Conflito: a tela que o resolve. */
   href?: string;
+  /** Pendente e cancelável: uma exclusão que nunca foi tentada (ADR 0070). */
+  cancelable?: boolean;
 }
 
 export interface SyncView {
@@ -146,6 +148,7 @@ function itemOf(entry: OutboxEntry, sending: boolean, now: Date): OutboxItemView
     ...base,
     state: "pendente",
     detail: `Na fila · nunca enviada · ${time(entry.createdAt)}`,
+    ...(entry.cancelable && { cancelable: true }),
   };
 }
 

@@ -585,24 +585,52 @@ try {
   assert.equal(afterEdit.body.version, versionOf(lostEdit.etag), "a versão sobe uma vez só");
   ok(`edição: ${editAttempts.length} envios com If-Match ${editAttempts[0].ifMatch}; o reenvio recebeu o 200 gravado, version ${afterEdit.body.version}`);
 
-  step(9, "Duas edições seguidas do mesmo imóvel: saem em ordem, a 2ª com a version da 1ª no If-Match");
+  step(9, "Duas edições seguidas do mesmo imóvel: offline saem numa só; com a 1ª no ar, a 2ª sai depois, com a version dela");
+  // Offline nada é tentado (ADR 0070): as duas edições nunca saíram, e a compactação leva só a mais nova, que tem o
+  // registro inteiro.
   await context.setOffline(true);
   await editNotes(page, casaAddress, "Nota A");
   await editNotes(page, casaAddress, "Nota B");
   await until(async () => (await outboxCount(page, user)) === 2, "duas edições na outbox");
-  const chainKeys = await outboxKeys(page, user);
-  const fromChain = puts.length;
+  const offlineKeys = await outboxKeys(page, user);
+  const fromCompacted = puts.length;
   await context.setOffline(false);
   await until(async () => (await outboxCount(page, user)) === 0, "as duas edições saem", 90_000);
+  const compacted = puts.slice(fromCompacted).filter((put) => offlineKeys.includes(put.key));
+  assert.deepEqual(compacted.map((put) => [put.key, put.status]), [[offlineKeys[1], 200]], "só a 2ª sai");
+  assert.equal(compacted[0].ifMatch, `"${afterEdit.body.version}"`);
+  const compactedOnServer = await serverProperty(user, casa);
+  assert.equal(compactedOnServer.body.notes, "Nota B");
+  ok(`offline: as duas nunca tentadas saem numa só, a 2ª (If-Match ${compacted[0].ifMatch} → 200), e o servidor fica com "Nota B"`);
+
+  // Com a 1ª no ar, ela já foi tentada e não é compactada: a 2ª espera atrás dela e sai com a version que ela devolveu.
+  let releaseFirst;
+  const firstHeld = new Promise((done) => (releaseFirst = done));
+  let holding = false;
+  await context.route("**/api/v1/properties/*", async (r) => {
+    if (r.request().method() !== "PUT" || holding) return r.fallback();
+    holding = true;
+    await firstHeld;
+    return r.fallback();
+  });
+  const fromChain = puts.length;
+  await editNotes(page, casaAddress, "Nota C");
+  await until(async () => holding, "a 1ª está no ar", 10_000);
+  await editNotes(page, casaAddress, "Nota D");
+  await until(async () => (await outboxCount(page, user)) === 2, "a 2ª na fila atrás da 1ª");
+  const chainKeys = await outboxKeys(page, user);
+  releaseFirst();
+  await until(async () => (await outboxCount(page, user)) === 0, "as duas edições saem", 90_000);
+  await context.unroute("**/api/v1/properties/*");
   const chain = chainKeys.map((key) => puts.slice(fromChain).find((put) => put.key === key && put.status === 200));
   assert.ok(chain.every(Boolean), "cada edição aceita com 200");
   assert.ok(chain[0].at < chain[1].at, "a 1ª sai antes da 2ª");
-  assert.equal(chain[0].ifMatch, `"${afterEdit.body.version}"`);
+  assert.equal(chain[0].ifMatch, `"${compactedOnServer.body.version}"`);
   assert.equal(chain[1].ifMatch, chain[0].etag, "a 2ª leva a version que a 1ª devolveu");
   const chained = await serverProperty(user, casa);
-  assert.equal(chained.body.notes, "Nota B");
+  assert.equal(chained.body.notes, "Nota D");
   assert.equal(chained.body.version, versionOf(chain[1].etag));
-  ok(`If-Match ${chain[0].ifMatch} → 200 ${chain[0].etag}; If-Match ${chain[1].ifMatch} → 200 ${chain[1].etag}; servidor com "Nota B"`);
+  ok(`If-Match ${chain[0].ifMatch} → 200 ${chain[0].etag}; If-Match ${chain[1].ifMatch} → 200 ${chain[1].etag}; servidor com "Nota D"`);
 
   step(10, "412 version-conflict: outro aparelho mudou o client; marca o conflito e não entra em laço");
   await goTo(page, "Clientes");
@@ -1067,9 +1095,9 @@ try {
   assert.equal((await serverInspection(user, online)).status, 404);
   ok(`DELETE com If-Match "${onlineVersion}" e chave v7 → 204; a linha some e o GET responde 404`);
 
-  // Offline, pela tela de campo: uma edição na fila antes da exclusão nunca chega ao servidor depois dela. Com a página
-  // visível, o detector do pacote diz "online" mesmo sem rede: a edição é tentada na hora e falha. Já tentada, ela pode
-  // ter sido aplicada e não é compactada (frontend.md, "Escrita (push)"): sai antes do DELETE, com a mesma chave.
+  // Offline, pela tela de campo: uma edição na fila antes da exclusão nunca chega ao servidor depois dela. Com
+  // `navigator.onLine` falso, a outbox não envia (ADR 0070): a edição nunca é tentada, e a exclusão a compacta
+  // (frontend.md, "Escrita (push)"). O servidor só vê o DELETE, com a versão confirmada.
   const offline = await createInspection(page, roteiroOption);
   await mark(page, "Piso", "Bom");
   await inspectionSettled(page, user, "a vistoria a excluir offline sincroniza");
@@ -1080,6 +1108,7 @@ try {
   await mark(page, "Paredes", "Ruim");
   await wait(1800);
   assert.ok((await outboxCount(page, user)) >= 1, "offline, a edição fica na fila");
+  assert.equal(puts.length, fromPendingEdit, "offline, a edição nem é tentada");
   const fromOffline = { puts: puts.length, deletes: deletes.length };
   const pendingDialog = await askToDelete(page, page.getByRole("banner"));
   await pendingDialog.getByText("As alterações ainda não enviadas também são descartadas.", { exact: false }).waitFor();
@@ -1103,14 +1132,55 @@ try {
   const offlineDelete = deletes.slice(fromOffline.deletes);
   assert.equal(offlineDelete.length, 1);
   assert.equal(offlineDelete[0].status, 204);
-  const pendingEdit = puts.slice(fromPendingEdit).filter((put) => put.id === offline);
-  assert.ok(pendingEdit.length > 0, "a edição pendente foi tentada");
-  assert.equal(new Set(pendingEdit.map((put) => put.key)).size, 1, "só a edição pendente, sempre com a mesma chave");
-  assert.ok(pendingEdit.every((put) => put.at < offlineDelete[0].at), "nenhum PUT depois do DELETE");
-  assert.equal(offlineDelete[0].ifMatch, `"${versionOf(pendingEdit.findLast(succeeded)?.etag) ?? offlineVersion}"`);
+  assert.equal(puts.slice(fromPendingEdit).filter((put) => put.id === offline).length, 0, "a edição é compactada");
+  assert.equal(offlineDelete[0].ifMatch, `"${offlineVersion}"`);
   assert.equal((await serverInspection(user, offline)).status, 404);
-  ok(
-    `a rede volta: a edição já tentada sai antes (${pendingEdit.map((put) => put.status).join(", ")}, mesma chave), o DELETE por último com a versão dela → 204, e o GET responde 404`,
+  ok("a rede volta: a edição nunca tentada é compactada, e só sai o DELETE, com a versão confirmada → 204, e o GET responde 404");
+
+  // Cancelar (#117, ADR 0070): offline, a exclusão nunca tentada sai da fila pelo "Cancelar" de Pendências. A linha
+  // sai do "Excluindo", a tela de campo volta editável, e com a rede de volta nenhum DELETE sai.
+  const spared = await createInspection(page, roteiroOption);
+  await mark(page, "Piso", "Bom");
+  await inspectionSettled(page, user, "a vistoria a manter sincroniza");
+  await context.setOffline(true);
+  await page.getByText("Você está offline").waitFor();
+  const fromCancelled = { puts: puts.length, deletes: deletes.length };
+  await (await askToDelete(page, page.getByRole("banner"))).getByRole("button", { name: "Excluir vistoria" }).click();
+  await page.getByRole("heading", { level: 1, name: "Vistorias" }).waitFor();
+  const cancelledRow = inspectionRow(page, spared);
+  await cancelledRow.getByText("Excluindo").waitFor();
+  await cancelledRow.getByRole("link").click();
+  await page.getByText("Para mantê-la, cancele a exclusão em Pendências", { exact: false }).waitFor();
+  await page.getByRole("button", { name: /^Pendências/ }).locator("visible=true").first().click();
+  const pendingPanel = page.getByRole("dialog", { name: "Pendências" });
+  const cancel = pendingPanel.getByRole("button", { name: "Cancelar" });
+  await cancel.waitFor();
+  assert.equal(await cancel.count(), 1, "só a exclusão nunca tentada tem o Cancelar");
+  await shoot(page, "excluir-9-cancelar");
+  await cancel.click();
+  await pendingPanel.getByText("Tudo sincronizado.", { exact: false }).waitFor();
+  await page.keyboard.press("Escape");
+  await until(async () => (await page.getByText("Exclusão aguardando envio").count()) === 0, "o aviso da exclusão some", 5_000);
+  assert.equal(await chipsOf(page, "Piso").getByRole("radio", { name: "Novo" }).isDisabled(), false, "a tela volta editável");
+  await mark(page, "Paredes", "Bom");
+  ok("offline, \"Cancelar\" em Pendências: a exclusão sai da fila, o aviso some e a tela de campo volta editável");
+  await shoot(page, "excluir-10-cancelada");
+  await page.getByRole("link", { name: "Voltar", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Vistorias" }).waitFor();
+  assert.equal(await cancelledRow.getByText("Excluindo").count(), 0, "a linha sai do Excluindo");
+  await context.setOffline(false);
+  await until(async () => (await outboxCount(page, user)) === 0, "a edição depois do cancelamento sai", 90_000);
+  await wait(2000);
+  assert.equal(deletes.length, fromCancelled.deletes, "nenhum DELETE");
+  assert.ok(puts.slice(fromCancelled.puts).some((put) => put.id === spared && put.status === 200), "a edição sai");
+  assert.equal((await serverInspection(user, spared)).status, 200);
+  ok("a rede volta: nenhum DELETE, a edição feita depois do cancelamento sai (200), e a vistoria segue no servidor");
+  // Ela sai agora, online: os passos seguintes acham o imóvel com as vistorias de antes deste passo.
+  await (await askToDelete(page, cancelledRow)).getByRole("button", { name: "Excluir vistoria" }).click();
+  await until(
+    async () => (await cancelledRow.count()) === 0 && (await outboxCount(page, user)) === 0,
+    "a vistoria mantida sai depois",
+    90_000,
   );
 
   // Criada offline e excluída antes de ser tentada: some na hora, e a volta da rede não manda nada dela. Para ela nunca

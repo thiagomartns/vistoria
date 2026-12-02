@@ -105,9 +105,13 @@ export const UNAVAILABLE: UnavailableMessages = {
 /** O nome de um ambiente ainda sem nome, no Sheet e no Dialog de remover. */
 export const UNNAMED_ROOM = "Ambiente sem nome";
 
-/** O aviso do estado 6 do #107: a exclusão está na fila, e a tela fica só leitura. */
+/**
+ * O aviso do estado 6 do #107: a exclusão está na fila, e a tela fica só leitura. Enquanto ela não foi enviada, o
+ * "Cancelar" em Pendências a tira da fila (ADR 0070).
+ */
 export const DELETION_TITLE = "Exclusão aguardando envio";
-export const DELETION_DESCRIPTION = "Esta vistoria será excluída quando a conexão voltar.";
+export const DELETION_DESCRIPTION =
+  "Esta vistoria será excluída quando a conexão voltar. Para mantê-la, cancele a exclusão em Pendências enquanto ela não foi enviada.";
 
 type Values = Omit<InspectionRecord, "version">;
 type ItemPath = FieldPath<InspectionFormValues>;

@@ -1,7 +1,7 @@
 import { closeLocalDb, openLocalDb } from "@/shared/db/local-db";
 import { deleteDeviceDatabases } from "@/shared/db/wipe";
 import { type DraftsCollection, createDraftsCollection } from "@/shared/sync/drafts";
-import { type Outbox, startOutbox } from "@/shared/sync/outbox";
+import { type Outbox, startOutbox, wasCancelled } from "@/shared/sync/outbox";
 import {
   type CursorsCollection,
   type SkipMarksCollection,
@@ -187,7 +187,10 @@ export async function closeLocalStore(): Promise<void> {
 export async function pendingOf(ownerId: string): Promise<number> {
   const store = await openLocalStore(ownerId);
   await store.drafts.preload();
-  const queued = (await store.outbox.peekOutbox()).length;
+  // A exclusão cancelada não é alteração a perder: ela não sai mais (ADR 0070).
+  const queued = (await store.outbox.peekOutbox()).filter(
+    (transaction) => !wasCancelled(transaction.idempotencyKey),
+  ).length;
   const held = store.drafts.toArray.filter(
     (draft) => draft.status === "rejected" || draft.status === "conflict",
   ).length;
