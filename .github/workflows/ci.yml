@@ -55,7 +55,7 @@ jobs:
       # Sem `version`: lê o packageManager do package.json da raiz.
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           cache: pnpm
@@ -107,7 +107,7 @@ jobs:
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           cache: pnpm
@@ -232,7 +232,7 @@ jobs:
 
       # O cache do pnpm ao lado do build das imagens (ADR 0069): a `main` só lê o cache que a própria `main` gravou, e o de
       # um PR fica no escopo dele. Envenenar o cache exige código já rodando na `main`.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0 # zizmor: ignore[cache-poisoning]
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.1.0 # zizmor: ignore[cache-poisoning]
         with:
           node-version-file: .node-version
           cache: pnpm
@@ -333,7 +333,7 @@ jobs:
           persist-credentials: false
 
       # Sem SARIF (advanced-security: false): o job não precisa de security-events: write.
-      - uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           inputs: .github/workflows
           version: 1.30.1
