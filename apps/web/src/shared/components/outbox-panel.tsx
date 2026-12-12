@@ -24,8 +24,8 @@ const ICON: Record<OutboxItemState, { icon: LucideIcon; className: string }> = {
   rejeitada: { icon: CircleAlert, className: "text-danger-text" },
 };
 
-type OutboxPanelItemProps = OutboxItemView & {
-  /** Só a pendente que nunca foi tentada pode ser cancelada. */
+type OutboxPanelItemProps = Omit<OutboxItemView, "cancelable"> & {
+  /** Só a exclusão pendente que nunca foi tentada pode ser cancelada (ADR 0070). */
   onCancel?: () => void;
   /** Conflito: abre o ConflictResolver. */
   onResolve?: () => void;
@@ -79,21 +79,24 @@ function Group({
   title,
   items,
   onResolve,
+  onCancel,
 }: {
   title: string;
   items: OutboxItemView[];
   onResolve?: (item: OutboxItemView) => void;
+  onCancel?: (item: OutboxItemView) => void;
 }) {
   if (items.length === 0) return null;
   return (
     <section className="flex flex-col gap-2" aria-label={title}>
       <h3 className="text-xs font-semibold text-muted-foreground uppercase">{title}</h3>
       <ul className="flex flex-col gap-2">
-        {items.map((item) => (
+        {items.map(({ cancelable, ...item }) => (
           <OutboxPanelItem
             key={item.id}
             {...item}
             onResolve={item.href && onResolve ? () => onResolve(item) : undefined}
+            onCancel={cancelable && onCancel ? () => onCancel(item) : undefined}
           />
         ))}
       </ul>
@@ -111,6 +114,8 @@ type OutboxPanelProps = {
   onRetryNow: () => void;
   /** "Resolver" num conflito: abre a tela do `href` dele. */
   onResolve?: (item: OutboxItemView) => void;
+  /** "Cancelar" numa exclusão nunca tentada (`cancelable`): ela sai da fila. */
+  onCancel?: (item: OutboxItemView) => void;
 };
 
 export function OutboxPanel({
@@ -122,6 +127,7 @@ export function OutboxPanel({
   waiting,
   onRetryNow,
   onResolve,
+  onCancel,
 }: OutboxPanelProps) {
   const pending = actionNeeded.length + failing.length + waiting.length;
   return (
@@ -129,7 +135,7 @@ export function OutboxPanel({
       <div className="flex flex-col gap-5 px-5 pb-5">
         <Group title="Ação necessária" items={actionNeeded} onResolve={onResolve} />
         <Group title="Falha no envio" items={failing} />
-        <Group title="Aguardando envio" items={waiting} />
+        <Group title="Aguardando envio" items={waiting} onCancel={onCancel} />
         {pending > 0 ? (
           <Button variant="outline" className="w-full" onClick={onRetryNow}>
             Tentar agora

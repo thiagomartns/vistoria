@@ -205,11 +205,24 @@ public class InspectionCompletionSnapshotTests(ApiFactory factory) : IClassFixtu
         client.GetProperty("document").GetString().Should().Be(document);
     }
 
-    // A vistoria no delta desde o começo: o usuário do teste é novo, então a primeira página tem todas.
+    // A vistoria no delta desde o começo: o usuário do teste é novo, então a primeira página tem todas. O teto do delta é o
+    // MIN_ACTIVE_ROWVERSION() do banco inteiro: com a transação de outro teste aberta em paralelo, a vistoria já
+    // confirmada só entra na página quando ela fecha. Relê até ela entrar, por no máximo 100 leituras, 100 ms entre elas.
     private static async Task<JsonElement> DeltaItem(HttpClient http, Guid id)
     {
-        var page = await Body(await http.GetAsync("/api/v1/sync/inspections?limit=100", Ct));
-        return page.GetProperty("items").EnumerateArray().Single(item => item.GetProperty("id").GetGuid() == id);
+        for (var reads = 1; ; reads++)
+        {
+            var page = await Body(await http.GetAsync("/api/v1/sync/inspections?limit=100", Ct));
+            var found = page.GetProperty("items").EnumerateArray()
+                .Where(item => item.GetProperty("id").GetGuid() == id)
+                .ToList();
+            if (found.Count > 0 || reads == 100)
+            {
+                return found.Should().ContainSingle().Subject;
+            }
+
+            await Task.Delay(100, Ct);
+        }
     }
 
     private static string PathOf(Guid id) => $"/api/v1/inspections/{id}";

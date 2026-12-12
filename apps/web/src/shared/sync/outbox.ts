@@ -113,17 +113,25 @@ export function outboxHeaders(
 }
 
 /**
- * "Online" para a outbox de `ownerId`: rede **e** sessão ativa desse mesmo usuário. Sem token, a fila fica parada
- * (sessão expirada ou renovando); com o token de outro usuário também, para a fila de um nunca sair com a conta do outro.
- * Avisa o executor quando a rede volta e quando o dono entra ou renova, e ele zera o backoff e envia. Na volta da rede,
- * a renovação sai antes do aviso: o executor encontra a sessão `renewing` e só envia depois do refresh.
+ * O navegador diz que não vai à rede (`navigator.onLine` falso). O `WebOnlineDetector` do pacote diz "online" com a
+ * página visível mesmo assim; a outbox não: uma requisição que não sai não é tentativa, e a transação fica nunca
+ * tentada, compactável e cancelável (ADR 0070). `true` não garante rede, então "online" continua sendo tentar.
+ */
+const browserOffline = () => typeof navigator !== "undefined" && navigator.onLine === false;
+
+/**
+ * "Online" para a outbox de `ownerId`: rede **e** sessão ativa desse mesmo usuário. Sem rede no navegador, a fila fica
+ * parada, nem com a página visível (ADR 0070). Sem token, também (sessão expirada ou renovando); com o token de outro
+ * usuário também, para a fila de um nunca sair com a conta do outro. Avisa o executor quando a rede volta e quando o
+ * dono entra ou renova, e ele zera o backoff e envia. Na volta da rede, a renovação sai antes do aviso: o executor
+ * encontra a sessão `renewing` e só envia depois do refresh.
  */
 export function ownerOnlineDetector(
   ownerId: string,
   network: OnlineDetector = new WebOnlineDetector(),
 ): OnlineDetector {
   const listeners = new Set<() => void>();
-  const isOnline = () => network.isOnline() && canSendAs(ownerId);
+  const isOnline = () => !browserOffline() && network.isOnline() && canSendAs(ownerId);
   const notify = () => {
     for (const listener of listeners) listener();
   };
@@ -189,23 +197,52 @@ export function forgetAttempt(idempotencyKey: string): void {
   }
 }
 
+// Cancelamento (ADR 0070): só uma exclusão nunca tentada sai da fila pela pessoa ("Cancelar" no OutboxPanel). Como na
+// compactação, o executor não deixa tirá-la da fila; a marca a transforma em no-op quando ela chega à frente, e o
+// otimista é desfeito na hora, porque offline ela não chega à frente.
+
+const cancelKey = (idempotencyKey: string) => `vistoria-cancelled:${idempotencyKey}`;
+
+/** A transação foi cancelada: quando chegar à frente, termina sem envio. Sem armazenamento, nada foi cancelado. */
+export function wasCancelled(idempotencyKey: string): boolean {
+  try {
+    return localStorage.getItem(cancelKey(idempotencyKey)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+function forgetCancel(idempotencyKey: string): void {
+  try {
+    localStorage.removeItem(cancelKey(idempotencyKey));
+  } catch {
+    // Uma marca que sobra não tem efeito: a chave não volta para a fila.
+  }
+}
+
 const sameKeys = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((key) => b.includes(key));
 
+type Queued = Awaited<ReturnType<Outbox["peekOutbox"]>>[number];
+
+/** O que a fila ainda vai enviar: sem as transações canceladas. */
+const live = (queued: readonly Queued[]) =>
+  queued.filter((transaction) => !wasCancelled(transaction.idempotencyKey));
+
 /**
- * A transação nunca tentada tem na fila uma mais nova do mesmo registro e do mesmo envio, ou uma exclusão (`removals`)
- * mais nova dele. "Mais nova" é `createdAt` estritamente maior: num empate, a ordem da fila não é garantida, e não
- * compactar é o lado seguro.
+ * As transações que tornam a nunca tentada desnecessária: uma mais nova do mesmo registro e do mesmo envio, ou uma
+ * exclusão (`removals`) mais nova dele, nenhuma cancelada. "Mais nova" é `createdAt` estritamente maior: num empate, a
+ * ordem da fila não é garantida, e não compactar é o lado seguro.
  */
-async function isSuperseded(
+async function supersededBy(
   outbox: Outbox | undefined,
   transactionId: string,
   removals: ReadonlySet<string>,
-): Promise<boolean> {
-  const queued = (await outbox?.peekOutbox()) ?? [];
+): Promise<Queued[]> {
+  const queued = live((await outbox?.peekOutbox()) ?? []);
   const self = queued.find((transaction) => transaction.id === transactionId);
-  if (!self || self.retryCount > 0) return false;
-  return queued.some(
+  if (!self || self.retryCount > 0) return [];
+  return queued.filter(
     (transaction) =>
       transaction.createdAt.getTime() > self.createdAt.getTime() &&
       (transaction.mutationFnName === self.mutationFnName ||
@@ -214,13 +251,13 @@ async function isSuperseded(
   );
 }
 
-/** Há na fila, além desta, uma exclusão (`removals`) do mesmo registro. */
+/** Há na fila, além desta, uma exclusão (`removals`) do mesmo registro que não foi cancelada. */
 async function isRemovalQueued(
   outbox: Outbox | undefined,
   transactionId: string,
   removals: ReadonlySet<string>,
 ): Promise<boolean> {
-  const queued = (await outbox?.peekOutbox()) ?? [];
+  const queued = live((await outbox?.peekOutbox()) ?? []);
   const self = queued.find((transaction) => transaction.id === transactionId);
   if (!self) return false;
   return queued.some(
@@ -231,7 +268,11 @@ async function isRemovalQueued(
   );
 }
 
-/** Embrulha um envio com a compactação e a marca de tentativa. `removals`: os envios que excluem o registro. */
+/**
+ * Embrulha um envio com a compactação, o cancelamento e a marca de tentativa. `removals`: os envios que excluem o
+ * registro. Entre ler a marca de cancelamento e gravar a de tentativa não há `await`: na mesma aba, o "Cancelar" ou
+ * vem antes (e nada sai) ou encontra a tentativa (e não cancela).
+ */
 export function compacting(
   send: OutboxMutationFn<any>,
   outbox: () => Outbox | undefined,
@@ -239,8 +280,24 @@ export function compacting(
 ): OutboxMutationFn<any> {
   return async (params) => {
     const { transaction, idempotencyKey } = params;
-    if (!wasAttempted(idempotencyKey) && (await isSuperseded(outbox(), transaction.id, removals)))
+    if (!wasAttempted(idempotencyKey)) {
+      // Relida aqui, sem `await` até a marca: um cancelamento pode ter entrado durante a leitura da fila.
+      const newer = (await supersededBy(outbox(), transaction.id, removals)).filter(
+        (other) => !wasCancelled(other.idempotencyKey),
+      );
+      if (newer.length > 0) {
+        // A exclusão que leva esta edição não pode mais ser cancelada: cancelá-la perderia a edição, que não sai.
+        for (const other of newer) {
+          if (removals.has(other.mutationFnName)) markAttempted(other.idempotencyKey);
+        }
+        return;
+      }
+    }
+    if (wasCancelled(idempotencyKey)) {
+      forgetCancel(idempotencyKey);
+      forgetAttempt(idempotencyKey);
       return;
+    }
     markAttempted(idempotencyKey);
     try {
       const result = await send({
@@ -298,9 +355,60 @@ export function startOutbox({
       leaderElection: new WebLocksLeader(outboxName(ownerId)),
     }),
     onlineDetector: ownerOnlineDetector(ownerId),
+    // A cancelada que sobrou de antes de um reload não volta: nem para a camada otimista, nem para o envio; o executor
+    // a tira do armazenamento. A marca fica, e só uma chave que nunca volta à fila a lê.
+    beforeRetry: (transactions) => live(transactions),
     onStorageFailure: (diagnostic) => console.warn("[outbox] sem armazenamento", diagnostic),
   });
+  removalsOf.set(outbox, removals);
   return outbox;
+}
+
+/** Os envios que excluem o registro, por outbox: só eles podem ser cancelados. */
+const removalsOf = new WeakMap<Outbox, ReadonlySet<string>>();
+
+/**
+ * Uma transação da fila pode ser cancelada pela pessoa: é uma exclusão (`removals`) e nunca foi tentada (ADR 0070). A
+ * escrita (`PUT`) não: o rascunho, as transações seguintes e outros registros contam com ela.
+ */
+export function isCancelable(
+  outbox: Outbox,
+  transaction: Pick<Queued, "mutationFnName" | "idempotencyKey">,
+): boolean {
+  return (
+    removalsOf.get(outbox)?.has(transaction.mutationFnName) === true &&
+    !wasAttempted(transaction.idempotencyKey) &&
+    !wasCancelled(transaction.idempotencyKey)
+  );
+}
+
+/**
+ * "Cancelar" no OutboxPanel: a exclusão nunca tentada não sai, e o registro volta na hora como a fila o deixa sem ela
+ * (o "Excluindo" some, ou a vistoria criada no aparelho reaparece). Ela continua no armazenamento até o executor passar
+ * por ela, que termina sem envio (`compacting`), ou até um reload, que não a carrega (`beforeRetry`). Conferir a
+ * tentativa e gravar a marca é um trecho só, sem `await`. Devolve se cancelou.
+ *
+ * O otimista sai pelo `rollback` da transação do TanStack DB que a outbox pôs na collection (mesmo id), sem a cascata
+ * (`isSecondaryRollback`): ela desfaria as escritas de antes do mesmo registro, que continuam na fila. A collection
+ * expõe as transações só pelo `_state`, o mesmo que o executor usa para restaurar a fila.
+ */
+export async function cancelTransaction(outbox: Outbox, transactionId: string): Promise<boolean> {
+  const transaction = (await outbox.peekOutbox()).find((queued) => queued.id === transactionId);
+  if (!transaction || !isCancelable(outbox, transaction)) return false;
+  try {
+    localStorage.setItem(cancelKey(transaction.idempotencyKey), "1");
+  } catch {
+    return false;
+  }
+  for (const mutation of transaction.mutations) {
+    // A collection só expõe as transações pelo `_state`, o mesmo que o executor usa para restaurar a fila (ADR 0070).
+    // oxlint-disable-next-line no-underscore-dangle
+    const optimistic = mutation.collection._state.transactions.get(transaction.id);
+    if (optimistic?.state === "pending" || optimistic?.state === "persisting") {
+      optimistic.rollback({ isSecondaryRollback: true });
+    }
+  }
+  return true;
 }
 
 /**

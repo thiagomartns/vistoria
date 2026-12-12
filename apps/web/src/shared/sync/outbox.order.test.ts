@@ -113,7 +113,8 @@ describe("outbox serial", () => {
   });
 
   it("a ordem vale depois de recarregar: a fila guardada sem rede sai cliente antes do imóvel", async () => {
-    // Sem rede, todo envio falha (o executor tenta mesmo com `navigator.onLine` falso se a aba está visível).
+    // Sem rede, todo envio falha. Aqui o navegador diz que tem rede: com `navigator.onLine` falso, a outbox nem
+    // tentaria (ADR 0070), e a primeira transação não entraria em backoff.
     const offline = recorder(() => {
       throw retry();
     });

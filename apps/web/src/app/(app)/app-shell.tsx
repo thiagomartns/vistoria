@@ -159,6 +159,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           setPanelOpen(false);
           if (item.href) router.push(item.href);
         }}
+        onCancel={(item) => sync.cancel(item.id)}
       />
       <Toaster />
     </div>
